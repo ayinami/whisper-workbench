@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   package:
@@ -34,9 +34,15 @@ jobs:
           pnpm --dir apps/desktop install --frozen-lockfile
           pnpm --dir apps/desktop build
           pnpm --dir apps/desktop dist
-      - uses: actions/upload-artifact@v4
-        with:
-          name: whisper-workbench-windows
-          if-no-files-found: error
-          path: |
-            apps/desktop/release/*.exe
+      - name: 发布到 Releases（直链下载）
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = @(Get-ChildItem -Path "apps/desktop/release" -Filter "*.exe" | ForEach-Object { $_.FullName })
+          if ($files.Count -eq 0) { throw "未找到 .exe 文件" }
+          $tag = "custom-v0.2.1-$env:GITHUB_RUN_NUMBER"
+          gh release create $tag $files `
+            --target $env:GITHUB_SHA `
+            --title "Whisper工作台 定制版 #$env:GITHUB_RUN_NUMBER" `
+            --notes "自动打包产物（含长字幕断句修改）"
