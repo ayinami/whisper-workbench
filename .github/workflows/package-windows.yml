@@ -1,0 +1,42 @@
+name: Whisper工作台 Windows 构建
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: apps/desktop/package.json
+      - name: 安装锁定的 Python 运行及打包依赖
+        shell: pwsh
+        run: |
+          python -m venv .venv
+          .venv\Scripts\python.exe -m pip install --require-hashes -r backend/requirements.txt -r backend/requirements-build.txt
+      - name: 语法检查
+        shell: pwsh
+        run: .venv\Scripts\python.exe -m py_compile backend/app/asr/whisper_backend.py backend/app/audio/vad.py
+      - name: 安装桌面依赖并打包
+        shell: pwsh
+        run: |
+          pnpm --dir apps/desktop install --frozen-lockfile
+          pnpm --dir apps/desktop build
+          pnpm --dir apps/desktop dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: whisper-workbench-windows
+          if-no-files-found: error
+          path: |
+            apps/desktop/release/*.exe
