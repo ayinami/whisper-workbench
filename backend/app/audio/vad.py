@@ -31,7 +31,7 @@ def detect_speech(
     threshold: float = 0.5,
     min_speech_duration_ms: int = 250,
     min_silence_duration_ms: int = 100,
-    speech_pad_ms: int = 200,
+    speech_pad_ms: int = 120,
     energy_threshold: float = 0.01,
     check_cancelled: Callable[[], None] | None = None,
 ) -> list[SpeechSegment]:
