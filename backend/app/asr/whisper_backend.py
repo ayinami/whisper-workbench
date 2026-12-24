@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 from faster_whisper import WhisperModel
@@ -11,6 +12,15 @@ from faster_whisper import WhisperModel
 from app.audio.chunks import SpeechSegment
 
 ProgressCallback = Callable[[int, int], None]
+
+# 长字幕后处理断句阈值（参考 Issue #85：不硬砍解码上下文，靠词级时间戳智能切分）
+MAX_SEGMENT_DURATION_S = 8.0
+MAX_SEGMENT_CHARS = 32
+PAUSE_BREAK_S = 0.30
+MIN_SENTENCE_BREAK_S = 2.0
+MIN_SENTENCE_BREAK_CHARS = 10
+_SENTENCE_END_CHARS = frozenset("。！？!?")
+_SOFT_BREAK_CHARS = frozenset("、，,…；;")
 
 
 @dataclass(frozen=True)
@@ -112,13 +122,14 @@ def _recognize_clip(
     beam_size: int,
     check_cancelled: Callable[[], None] | None = None,
 ) -> list[tuple[float, float, str]]:
+    use_word_timestamps = task == "transcribe"
     segments, _info = model.transcribe(
         clip,
         language=language,
         task=task,
         beam_size=beam_size,
         condition_on_previous_text=False,
-        word_timestamps=False,
+        word_timestamps=use_word_timestamps,
         vad_filter=False,
     )
     recognized: list[tuple[float, float, str]] = []
@@ -126,6 +137,92 @@ def _recognize_clip(
         if check_cancelled is not None:
             check_cancelled()
         text = segment.text.strip()
-        if text:
+        if not text:
+            continue
+        if use_word_timestamps:
+            recognized.extend(_split_segment_if_long(segment, text))
+        else:
             recognized.append((segment.start, segment.end, text))
     return recognized
+
+
+def _split_segment_if_long(segment: Any, text: str) -> list[tuple[float, float, str]]:
+    """仅对超长或超字数的转录片段，按词级时间戳做自然断句。"""
+
+    seg_start = float(segment.start)
+    seg_end = float(segment.end)
+    if (seg_end - seg_start) <= MAX_SEGMENT_DURATION_S and len(text) <= MAX_SEGMENT_CHARS:
+        return [(seg_start, seg_end, text)]
+
+    raw_words = getattr(segment, "words", None)
+    words = [
+        w
+        for w in (raw_words or [])
+        if getattr(w, "word", "") and hasattr(w, "start") and hasattr(w, "end")
+    ]
+    if not words:
+        return [(seg_start, seg_end, text)]
+
+    results: list[tuple[float, float, str]] = []
+    buf: list[Any] = []
+    last_pause_idx = -1
+    last_soft_idx = -1
+
+    def emit(items: list[Any]) -> None:
+        piece_text = "".join(str(w.word) for w in items).strip()
+        if not piece_text:
+            return
+        start = max(seg_start, float(items[0].start))
+        end = min(seg_end, float(items[-1].end))
+        if end <= start:
+            end = min(seg_end, start + 0.05)
+        if end > start:
+            results.append((start, end, piece_text))
+
+    for word in words:
+        if buf:
+            gap = float(word.start) - float(buf[-1].end)
+            if gap >= PAUSE_BREAK_S:
+                last_pause_idx = len(buf) - 1
+                buf_dur = float(buf[-1].end) - float(buf[0].start)
+                buf_len = len("".join(str(w.word) for w in buf).strip())
+                if buf_dur >= 3.5 or buf_len >= 16:
+                    emit(buf)
+                    buf = []
+                    last_pause_idx = -1
+                    last_soft_idx = -1
+
+        buf.append(word)
+        token = str(word.word).strip()
+        cur_dur = float(buf[-1].end) - float(buf[0].start)
+        cur_len = len("".join(str(w.word) for w in buf).strip())
+
+        if token and token[-1] in _SENTENCE_END_CHARS:
+            last_soft_idx = len(buf) - 1
+            if cur_dur >= MIN_SENTENCE_BREAK_S or cur_len >= MIN_SENTENCE_BREAK_CHARS:
+                emit(buf)
+                buf = []
+                last_pause_idx = -1
+                last_soft_idx = -1
+                continue
+        elif token and token[-1] in _SOFT_BREAK_CHARS:
+            last_soft_idx = len(buf) - 1
+
+        if cur_dur >= MAX_SEGMENT_DURATION_S or cur_len >= MAX_SEGMENT_CHARS:
+            if 0 <= last_pause_idx < len(buf) - 1:
+                cut = last_pause_idx + 1
+                emit(buf[:cut])
+                buf = buf[cut:]
+            elif 0 <= last_soft_idx < len(buf) - 1:
+                cut = last_soft_idx + 1
+                emit(buf[:cut])
+                buf = buf[cut:]
+            else:
+                emit(buf)
+                buf = []
+            last_pause_idx = -1
+            last_soft_idx = -1
+
+    if buf:
+        emit(buf)
+    return results or [(seg_start, seg_end, text)]
